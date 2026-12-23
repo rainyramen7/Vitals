@@ -192,7 +192,7 @@ struct SettingsView: View {
     }
 
     private func ignoreRuleRow(_ rule: IgnoreRule) -> some View {
-        let isScopedRuntime = isRuntimeRule(rule)
+        let showArgField = (rule.bundleIdentifier == nil || rule.bundleIdentifier?.isEmpty == true) || rule.argContains != nil
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 8) {
@@ -224,7 +224,7 @@ struct SettingsView: View {
                 .help("Remove ignore rule")
             }
 
-            if isScopedRuntime || rule.argContains != nil {
+            if showArgField {
                 HStack(spacing: 6) {
                     Text("arg:")
                         .font(.system(size: 10.5, design: .monospaced))
@@ -235,12 +235,17 @@ struct SettingsView: View {
                             get: { rule.argContains ?? "" },
                             set: { newValue in
                                 var updated = rule
-                                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                                updated.argContains = trimmed.isEmpty ? nil : trimmed
+                                updated.argContains = newValue.isEmpty ? nil : newValue
                                 controller.updateIgnoreRule(updated)
                             }
                         )
                     )
+                    .onSubmit {
+                        var updated = rule
+                        let trimmed = (rule.argContains ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        updated.argContains = trimmed.isEmpty ? nil : trimmed
+                        controller.updateIgnoreRule(updated)
+                    }
                     .textFieldStyle(.plain)
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(VitalsTheme.ink)
@@ -266,14 +271,6 @@ struct SettingsView: View {
             RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .strokeBorder(VitalsTheme.hairline, lineWidth: 1)
         )
-    }
-
-    private func isRuntimeRule(_ rule: IgnoreRule) -> Bool {
-        if let name = rule.executableName?.lowercased(),
-           RuntimeMatcher.sharedRuntimes.contains(name) {
-            return true
-        }
-        return false
     }
 
     private func ruleSubtitle(_ rule: IgnoreRule) -> String {
