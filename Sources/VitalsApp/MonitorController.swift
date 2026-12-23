@@ -130,12 +130,15 @@ final class MonitorController: ObservableObject {
 
         resolvedNotifications.onQuit = { [weak self] event in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                let uid = self.processes.first(where: { $0.snapshot.key == event.processKey })?.snapshot.uid ?? getuid()
+                guard let self,
+                      let target = self.processes.first(where: { $0.snapshot.key == event.processKey })
+                else {
+                    return
+                }
                 self.requestTermination(
-                    pid: event.processKey.pid,
-                    uid: uid,
-                    name: event.processName,
+                    pid: target.snapshot.key.pid,
+                    uid: target.snapshot.uid,
+                    name: self.displayNames[target.snapshot.key] ?? target.snapshot.name,
                     action: .gracefulQuit
                 )
             }
