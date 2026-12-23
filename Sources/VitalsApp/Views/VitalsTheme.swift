@@ -95,6 +95,10 @@ enum VitalsTheme {
         NSColor(hex: isDark ? 0x7CC4FA : 0x184E77)
     }
 
+    static func elevatedAccentNSColor(isDark: Bool) -> NSColor {
+        NSColor(hex: isDark ? 0x8DC2B3 : 0x2B6456)
+    }
+
     private static func adaptive(
         name: String,
         light: UInt32,

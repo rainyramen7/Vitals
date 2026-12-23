@@ -207,12 +207,21 @@ struct PopoverRootView: View {
 
     // MARK: - Header
 
+    private var headerFishTint: Color {
+        switch controller.menuBarStatus {
+        case .alert: return VitalsTheme.alertAccent
+        case .elevated: return VitalsTheme.portAccent
+        case .calm, .snoozed: return VitalsTheme.ink
+        }
+    }
+
     private var headerView: some View {
         HStack(spacing: 8) {
             if uiState.route == .dashboard {
                 FishMarkView(
                     size: 22,
-                    tint: controller.activeAlerts.isEmpty ? VitalsTheme.ink : VitalsTheme.alertAccent
+                    tint: headerFishTint,
+                    status: controller.menuBarStatus
                 )
                 Text("Vitals")
                     .font(.system(size: 13.5, weight: .semibold))

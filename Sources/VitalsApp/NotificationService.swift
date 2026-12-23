@@ -1,9 +1,11 @@
 import Foundation
+import os
 import UserNotifications
 import VitalsCore
 
 @MainActor
 final class NotificationService: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
+    private nonisolated static let logger = Logger(subsystem: "local.vitals.app", category: "notifications")
     static let categoryIdentifier = "VITALS_ALERT"
     static let quitActionIdentifier = "QUIT"
     static let ignoreActionIdentifier = "IGNORE"
@@ -67,6 +69,7 @@ final class NotificationService: NSObject, ObservableObject, UNUserNotificationC
             refreshAuthorizationStatus()
             return granted
         } catch {
+            Self.logger.error("Failed to request notification authorization: \(error.localizedDescription, privacy: .public)")
             refreshAuthorizationStatus()
             return false
         }
@@ -87,8 +90,11 @@ final class NotificationService: NSObject, ObservableObject, UNUserNotificationC
         content.sound = .default
         content.categoryIdentifier = Self.categoryIdentifier
 
-        if let data = try? encoder.encode(event) {
+        do {
+            let data = try encoder.encode(event)
             content.userInfo = [Self.alertEventUserInfoKey: data]
+        } catch {
+            Self.logger.error("Failed to encode alert event: \(error.localizedDescription, privacy: .public)")
         }
 
         let request = UNNotificationRequest(
@@ -96,7 +102,11 @@ final class NotificationService: NSObject, ObservableObject, UNUserNotificationC
             content: content,
             trigger: nil
         )
-        UNUserNotificationCenter.current().add(request) { _ in }
+        UNUserNotificationCenter.current().add(request) { error in
+            if let error {
+                Self.logger.error("Failed to schedule notification: \(error.localizedDescription, privacy: .public)")
+            }
+        }
     }
 
     static func formatBody(for event: AlertEvent) -> String {
@@ -140,9 +150,12 @@ final class NotificationService: NSObject, ObservableObject, UNUserNotificationC
 
         if let eventData {
             Task { @MainActor [weak self] in
-                guard let self,
-                      let event = try? self.decoder.decode(AlertEvent.self, from: eventData)
-                else {
+                guard let self else { return }
+                let event: AlertEvent
+                do {
+                    event = try self.decoder.decode(AlertEvent.self, from: eventData)
+                } catch {
+                    Self.logger.error("Failed to decode alert event from notification: \(error.localizedDescription, privacy: .public)")
                     return
                 }
                 switch actionIdentifier {

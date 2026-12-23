@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import os
 import VitalsCore
 
 struct TerminationConfirmation: Identifiable, Equatable, Sendable {
@@ -76,6 +77,7 @@ final class MonitorController: ObservableObject {
     @Published private(set) var ports: [ListeningPort] = []
     @Published private(set) var activeAlerts: [ActiveAlert] = []
     @Published private(set) var hasActiveAlert: Bool = false
+    @Published private(set) var menuBarStatus: FishStatus = .calm
     @Published var settings: AlertSettings
     @Published var pendingConfirmation: TerminationConfirmation?
     @Published var lastError: String?
@@ -99,7 +101,9 @@ final class MonitorController: ObservableObject {
     private var isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
     private var acceleratedTicksRemaining = 0
 
+    private static let logger = Logger(subsystem: "local.vitals.app", category: "monitor")
     private var bundleIDCache: [ProcessKey: String?] = [:]
+    private var missingIconKeys: Set<ProcessKey> = []
     private var cancellables: Set<AnyCancellable> = []
     private nonisolated(unsafe) var workspaceObservers: [NSObjectProtocol] = []
     private nonisolated(unsafe) var powerObserver: NSObjectProtocol?
@@ -267,13 +271,16 @@ final class MonitorController: ObservableObject {
         )
         switch result {
         case .succeeded:
+            Self.logger.info("Sent \(String(describing: action), privacy: .public) to \(name, privacy: .public) (pid \(pid, privacy: .public))")
             lastError = nil
             acceleratedTicksRemaining = 6
             scheduleTimer()
             refreshNow(scanPorts: isPopoverOpen)
         case .blocked(let reason):
+            Self.logger.warning("Blocked termination of \(name, privacy: .public) (pid \(pid, privacy: .public)): \(reason, privacy: .public)")
             lastError = reason
-        case .failed(_, let message):
+        case .failed(let code, let message):
+            Self.logger.error("Failed terminating \(name, privacy: .public) (pid \(pid, privacy: .public), errno \(code, privacy: .public)): \(message, privacy: .public)")
             lastError = message
         }
     }
@@ -289,6 +296,7 @@ final class MonitorController: ObservableObject {
         var nextAlerts = activeAlerts
         nextAlerts.removeAll { $0.processKey == key }
         setActiveAlerts(nextAlerts)
+        updateMenuBarStatus(now: Date())
     }
 
     func ignoreAlert(_ event: AlertEvent) {
@@ -322,6 +330,7 @@ final class MonitorController: ObservableObject {
         var nextAlerts = activeAlerts
         nextAlerts.removeAll { $0.processKey == event.processKey }
         setActiveAlerts(nextAlerts)
+        updateMenuBarStatus(now: Date())
     }
 
     func dismissAlert(processKey: ProcessKey) {
@@ -329,6 +338,7 @@ final class MonitorController: ObservableObject {
         var nextAlerts = activeAlerts
         nextAlerts.removeAll { $0.processKey == processKey }
         setActiveAlerts(nextAlerts)
+        updateMenuBarStatus(now: Date())
     }
 
     func setSnooze(_ until: Date?) {
@@ -419,9 +429,12 @@ final class MonitorController: ObservableObject {
             let bundleID: String?
             if let cachedBundle = bundleIDCache[key] {
                 bundleID = cachedBundle
-                if isPopoverOpen && appIcons[key] == nil,
-                   let icon = NSRunningApplication(processIdentifier: key.pid)?.icon {
-                    appIcons[key] = icon
+                if isPopoverOpen && appIcons[key] == nil && !missingIconKeys.contains(key) {
+                    if let icon = NSRunningApplication(processIdentifier: key.pid)?.icon {
+                        appIcons[key] = icon
+                    } else {
+                        missingIconKeys.insert(key)
+                    }
                 }
             } else {
                 let app = NSRunningApplication(processIdentifier: key.pid)
@@ -434,8 +447,12 @@ final class MonitorController: ObservableObject {
                     displayNames[key] = item.snapshot.name
                 }
 
-                if isPopoverOpen, let icon = app?.icon {
-                    appIcons[key] = icon
+                if isPopoverOpen {
+                    if let icon = app?.icon {
+                        appIcons[key] = icon
+                    } else {
+                        missingIconKeys.insert(key)
+                    }
                 }
                 bundleID = resolvedBundleID
             }
@@ -471,6 +488,9 @@ final class MonitorController: ObservableObject {
         pruneDictionaryInPlace(&bundleIDCache, keeping: liveKeys)
         pruneDictionaryInPlace(&appIcons, keeping: liveKeys)
         pruneDictionaryInPlace(&displayNames, keeping: liveKeys)
+        if !missingIconKeys.isEmpty {
+            missingIconKeys.formIntersection(liveKeys)
+        }
 
         processes = enrichedProcesses
         topProcesses = Self.selectTopProcesses(from: enrichedProcesses, limit: 3)
@@ -484,9 +504,11 @@ final class MonitorController: ObservableObject {
     private func populateMissingAppIcons() {
         for process in processes {
             let key = process.snapshot.key
-            guard appIcons[key] == nil else { continue }
+            guard appIcons[key] == nil, !missingIconKeys.contains(key) else { continue }
             if let icon = NSRunningApplication(processIdentifier: key.pid)?.icon {
                 appIcons[key] = icon
+            } else {
+                missingIconKeys.insert(key)
             }
         }
     }
@@ -497,7 +519,6 @@ final class MonitorController: ObservableObject {
             dictionary.removeAll(keepingCapacity: true)
             return
         }
-        guard dictionary.count != liveKeys.count else { return }
         let staleKeys = dictionary.keys.filter { !liveKeys.contains($0) }
         guard !staleKeys.isEmpty else { return }
         for key in staleKeys {
@@ -540,6 +561,42 @@ final class MonitorController: ObservableObject {
         }
     }
 
+    private func updateMenuBarStatus(now: Date) {
+        let next: FishStatus
+        if let snoozedUntil = settings.snoozedUntil, snoozedUntil > now {
+            next = .snoozed
+        } else if !activeAlerts.isEmpty {
+            next = .alert
+        } else if isSystemElevated() {
+            next = .elevated
+        } else {
+            next = .calm
+        }
+
+        if menuBarStatus != next {
+            menuBarStatus = next
+        }
+    }
+
+    private func isSystemElevated() -> Bool {
+        if hostMetrics.cpuPercent >= 50.0 {
+            return true
+        }
+        if hostMetrics.memoryTotalBytes > 0 {
+            let memRatio = Double(hostMetrics.memoryUsedBytes) / Double(hostMetrics.memoryTotalBytes)
+            if memRatio >= 0.80 {
+                return true
+            }
+        }
+        let cpuElevatedFloor = settings.thresholds.cpuPercent * 0.70
+        for item in processes where !item.isBaseline {
+            if item.cpuPercent >= cpuElevatedFloor {
+                return true
+            }
+        }
+        return false
+    }
+
     private func reEvaluateAlerts(now: Date, sendNotifications: Bool) {
         let evaluation = alertEngine.evaluate(
             metrics: processes,
@@ -547,6 +604,7 @@ final class MonitorController: ObservableObject {
             settings: settings
         )
         setActiveAlerts(evaluation.activeAlerts)
+        updateMenuBarStatus(now: now)
 
         if sendNotifications {
             for event in evaluation.firedEvents {
