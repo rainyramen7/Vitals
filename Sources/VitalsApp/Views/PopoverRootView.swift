@@ -149,6 +149,7 @@ final class PopoverUIState: ObservableObject {
     @Published var resourcesSort: ProcessSortMode = .cpu
     @Published var expandedProcessKey: ProcessKey?
     @Published var portsSearch: String = ""
+    @Published var activeArgFieldRuleIDs: Set<UUID> = []
 }
 
 struct PopoverRootView: View {
@@ -299,7 +300,7 @@ struct PopoverRootView: View {
         case .ports:
             PortsView(controller: controller, uiState: uiState)
         case .settings:
-            SettingsView(controller: controller)
+            SettingsView(controller: controller, uiState: uiState)
         }
     }
 

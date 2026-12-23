@@ -3,6 +3,7 @@ import VitalsCore
 
 struct SettingsView: View {
     @ObservedObject var controller: MonitorController
+    @ObservedObject var uiState: PopoverUIState
 
     var body: some View {
         ScrollView {
@@ -192,7 +193,9 @@ struct SettingsView: View {
     }
 
     private func ignoreRuleRow(_ rule: IgnoreRule) -> some View {
-        let showArgField = (rule.bundleIdentifier == nil || rule.bundleIdentifier?.isEmpty == true) || rule.argContains != nil
+        let showArgField = (rule.bundleIdentifier?.isEmpty ?? true)
+            || rule.argContains != nil
+            || uiState.activeArgFieldRuleIDs.contains(rule.id)
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 8) {
@@ -212,6 +215,7 @@ struct SettingsView: View {
                 Spacer(minLength: 4)
 
                 Button {
+                    uiState.activeArgFieldRuleIDs.remove(rule.id)
                     controller.removeIgnoreRule(id: rule.id)
                 } label: {
                     Image(systemName: "trash")
@@ -234,6 +238,7 @@ struct SettingsView: View {
                         text: Binding(
                             get: { rule.argContains ?? "" },
                             set: { newValue in
+                                uiState.activeArgFieldRuleIDs.insert(rule.id)
                                 var updated = rule
                                 updated.argContains = newValue.isEmpty ? nil : newValue
                                 controller.updateIgnoreRule(updated)
