@@ -1,0 +1,511 @@
+import AppKit
+import Combine
+import Foundation
+import VitalsCore
+
+struct TerminationConfirmation: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let pid: pid_t
+    let uid: uid_t
+    let name: String
+    let action: TerminationAction
+    let reason: String
+
+    init(
+        id: UUID = UUID(),
+        pid: pid_t,
+        uid: uid_t,
+        name: String,
+        action: TerminationAction,
+        reason: String
+    ) {
+        self.id = id
+        self.pid = pid
+        self.uid = uid
+        self.name = name
+        self.action = action
+        self.reason = reason
+    }
+}
+
+private struct SampleBatch: Sendable {
+    let timestamp: Date
+    let hostMetrics: HostMetrics
+    let processes: [ProcessMetrics]
+    let ports: [ListeningPort]?
+}
+
+private final class SamplingWorker: @unchecked Sendable {
+    private let sampler = SystemSampler()
+    private let portScanner = PortScanner()
+    private var calculator = MetricsCalculator()
+
+    func collect(scanPorts: Bool, now: Date = Date()) -> SampleBatch {
+        let snapshots = sampler.sampleProcesses(now: now)
+        let processMetrics = calculator.process(snapshots: snapshots)
+
+        let hostMetrics: HostMetrics
+        if let hostSnapshot = sampler.sampleHost(now: now) {
+            hostMetrics = calculator.processHost(snapshot: hostSnapshot)
+        } else {
+            hostMetrics = HostMetrics(
+                cpuPercent: 0,
+                memoryUsedBytes: 0,
+                memoryTotalBytes: ProcessInfo.processInfo.physicalMemory
+            )
+        }
+
+        let ports = scanPorts ? portScanner.scanListeningPorts(for: snapshots) : nil
+        return SampleBatch(
+            timestamp: now,
+            hostMetrics: hostMetrics,
+            processes: processMetrics,
+            ports: ports
+        )
+    }
+}
+
+@MainActor
+final class MonitorController: ObservableObject {
+    @Published private(set) var hostMetrics: HostMetrics
+    @Published private(set) var processes: [ProcessMetrics] = []
+    @Published private(set) var ports: [ListeningPort] = []
+    @Published private(set) var activeAlerts: [ActiveAlert] = []
+    @Published var settings: AlertSettings
+    @Published var pendingConfirmation: TerminationConfirmation?
+    @Published var lastError: String?
+    @Published private(set) var notificationDenied: Bool = false
+    @Published private(set) var isPopoverOpen: Bool = false
+    @Published private(set) var appIcons: [ProcessKey: NSImage] = [:]
+    @Published private(set) var displayNames: [ProcessKey: String] = [:]
+
+    let notificationService: NotificationService
+
+    private let settingsStore: SettingsStore
+    private let processController: ProcessController
+    private var alertEngine = AlertEngine()
+
+    private let samplerQueue = DispatchQueue(label: "local.vitals.sampler", qos: .utility)
+    private let worker = SamplingWorker()
+    private var isSampling = false
+
+    private nonisolated(unsafe) var timer: Timer?
+    private var isDisplayAsleep = false
+    private var isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+    private var acceleratedTicksRemaining = 0
+
+    private var bundleIDCache: [ProcessKey: String?] = [:]
+    private var cancellables: Set<AnyCancellable> = []
+    private nonisolated(unsafe) var workspaceObservers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var powerObserver: NSObjectProtocol?
+
+    init(
+        settingsStore: SettingsStore = SettingsStore(),
+        notificationService: NotificationService? = nil
+    ) {
+        self.settingsStore = settingsStore
+        let loadedSettings = settingsStore.load()
+        self.settings = loadedSettings
+        self.hostMetrics = HostMetrics(
+            cpuPercent: 0,
+            memoryUsedBytes: 0,
+            memoryTotalBytes: ProcessInfo.processInfo.physicalMemory
+        )
+        let resolvedNotifications = notificationService ?? NotificationService()
+        self.notificationService = resolvedNotifications
+        self.processController = ProcessController(
+            appTerminator: { pid in
+                NSRunningApplication(processIdentifier: pid)?.terminate() ?? false
+            }
+        )
+
+        self.notificationDenied = resolvedNotifications.authorizationStatus == .denied
+
+        resolvedNotifications.$authorizationStatus
+            .receive(on: RunLoop.main)
+            .sink { [weak self] status in
+                self?.notificationDenied = (status == .denied)
+            }
+            .store(in: &cancellables)
+
+        resolvedNotifications.onQuit = { [weak self] event in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let uid = self.processes.first(where: { $0.snapshot.key == event.processKey })?.snapshot.uid ?? getuid()
+                self.requestTermination(
+                    pid: event.processKey.pid,
+                    uid: uid,
+                    name: event.processName,
+                    action: .gracefulQuit
+                )
+            }
+        }
+
+        resolvedNotifications.onIgnore = { [weak self] event in
+            Task { @MainActor [weak self] in
+                self?.ignoreAlert(event)
+            }
+        }
+
+        registerSystemObservers()
+        scheduleTimer()
+        refreshNow(scanPorts: true)
+    }
+
+    deinit {
+        timer?.invalidate()
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            workspaceCenter.removeObserver(observer)
+        }
+        if let powerObserver {
+            NotificationCenter.default.removeObserver(powerObserver)
+        }
+    }
+
+    // MARK: - Lifecycle & Refresh Control
+
+    func setPopoverOpen(_ open: Bool) {
+        guard isPopoverOpen != open else { return }
+        isPopoverOpen = open
+        scheduleTimer()
+        if open {
+            notificationService.refreshAuthorizationStatus()
+            refreshNow(scanPorts: true)
+        }
+    }
+
+    func refreshNow(scanPorts: Bool? = nil) {
+        guard !isSampling else { return }
+        isSampling = true
+        let shouldScanPorts = scanPorts ?? isPopoverOpen
+        let worker = self.worker
+
+        samplerQueue.async { [weak self] in
+            let batch = worker.collect(scanPorts: shouldScanPorts, now: Date())
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isSampling = false
+                self.applyBatch(batch)
+            }
+        }
+    }
+
+    // MARK: - Termination
+
+    func requestTermination(pid: pid_t, uid: uid_t, name: String, action: TerminationAction) {
+        lastError = nil
+        let policy = processController.policy(pid: pid, uid: uid, name: name, action: action)
+        switch policy {
+        case .blocked(let reason):
+            lastError = reason
+        case .requiresConfirmation(let reason):
+            pendingConfirmation = TerminationConfirmation(
+                pid: pid,
+                uid: uid,
+                name: name,
+                action: action,
+                reason: reason
+            )
+        case .allowed:
+            executeTermination(pid: pid, uid: uid, name: name, action: action)
+        }
+    }
+
+    func confirmPendingTermination() {
+        guard let pending = pendingConfirmation else { return }
+        pendingConfirmation = nil
+        executeTermination(pid: pending.pid, uid: pending.uid, name: pending.name, action: pending.action)
+    }
+
+    func cancelPendingTermination() {
+        pendingConfirmation = nil
+    }
+
+    private func executeTermination(pid: pid_t, uid: uid_t, name: String, action: TerminationAction) {
+        let result = processController.terminate(pid: pid, uid: uid, name: name, action: action)
+        switch result {
+        case .succeeded:
+            lastError = nil
+            acceleratedTicksRemaining = 6
+            scheduleTimer()
+            refreshNow(scanPorts: isPopoverOpen)
+        case .blocked(let reason):
+            lastError = reason
+        case .failed(_, let message):
+            lastError = message
+        }
+    }
+
+    // MARK: - Alerts, Snooze & Ignore Rules
+
+    func ignoreProcess(key: ProcessKey) {
+        guard let metrics = processes.first(where: { $0.snapshot.key == key }) else { return }
+        let name = displayNames[key] ?? metrics.snapshot.name
+        let rule = settingsStore.makeIgnoreRule(for: metrics, displayName: name)
+        addIgnoreRule(rule)
+        alertEngine.dismiss(processKey: key)
+        activeAlerts.removeAll { $0.processKey == key }
+    }
+
+    func ignoreAlert(_ event: AlertEvent) {
+        let snapshot = ProcessSnapshot(
+            key: event.processKey,
+            uid: getuid(),
+            ppid: 0,
+            name: event.processName,
+            executablePath: event.executablePath,
+            arguments: event.arguments,
+            bundleIdentifier: event.bundleIdentifier,
+            userTimeNs: 0,
+            systemTimeNs: 0,
+            physicalFootprintBytes: event.memoryBytes,
+            idleWakeups: 0,
+            diskReadBytes: 0,
+            diskWriteBytes: 0,
+            sampledAt: event.firedAt
+        )
+        let metrics = ProcessMetrics(
+            snapshot: snapshot,
+            cpuPercent: event.cpuPercent,
+            memoryBytes: event.memoryBytes,
+            estimatedEnergy: event.estimatedEnergy,
+            isBaseline: false
+        )
+        let name = displayNames[event.processKey] ?? event.processName
+        let rule = settingsStore.makeIgnoreRule(for: metrics, displayName: name)
+        addIgnoreRule(rule)
+        alertEngine.dismiss(processKey: event.processKey)
+        activeAlerts.removeAll { $0.processKey == event.processKey }
+    }
+
+    func dismissAlert(processKey: ProcessKey) {
+        alertEngine.dismiss(processKey: processKey)
+        activeAlerts.removeAll { $0.processKey == processKey }
+    }
+
+    func setSnooze(_ until: Date?) {
+        var updated = settings
+        updated.snoozedUntil = until
+        settings = updated
+        settingsStore.save(updated)
+    }
+
+    func updateThresholds(_ thresholds: AlertThresholds) {
+        var updated = settings
+        updated.thresholds = thresholds
+        settings = updated
+        settingsStore.save(updated)
+        reEvaluateAlerts(now: Date(), sendNotifications: false)
+    }
+
+    func addIgnoreRule(_ rule: IgnoreRule) {
+        var updated = settings
+        updated.ignoreRules.append(rule)
+        settings = updated
+        settingsStore.save(updated)
+        reEvaluateAlerts(now: Date(), sendNotifications: false)
+    }
+
+    func updateIgnoreRule(_ rule: IgnoreRule) {
+        guard let index = settings.ignoreRules.firstIndex(where: { $0.id == rule.id }) else { return }
+        var updated = settings
+        updated.ignoreRules[index] = rule
+        settings = updated
+        settingsStore.save(updated)
+        reEvaluateAlerts(now: Date(), sendNotifications: false)
+    }
+
+    func removeIgnoreRule(id: UUID) {
+        var updated = settings
+        updated.ignoreRules.removeAll { $0.id == id }
+        settings = updated
+        settingsStore.save(updated)
+        reEvaluateAlerts(now: Date(), sendNotifications: false)
+    }
+
+    // MARK: - Notifications & App Controls
+
+    func requestNotificationPermission() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.notificationService.requestAuthorization()
+            self.notificationDenied = (self.notificationService.authorizationStatus == .denied)
+        }
+    }
+
+    func openNotificationSettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") else {
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
+    func quitVitals() {
+        NSApplication.shared.terminate(nil)
+    }
+
+    // MARK: - Internal Snapshot Application & Enrichment
+
+    private func applyBatch(_ batch: SampleBatch) {
+        hostMetrics = batch.hostMetrics
+
+        var liveKeys = Set<ProcessKey>()
+        liveKeys.reserveCapacity(batch.processes.count)
+
+        var enrichedProcesses: [ProcessMetrics] = []
+        enrichedProcesses.reserveCapacity(batch.processes.count)
+
+        for item in batch.processes {
+            let key = item.snapshot.key
+            liveKeys.insert(key)
+
+            let bundleID: String?
+            if let cachedBundle = bundleIDCache[key] {
+                bundleID = cachedBundle
+            } else {
+                let app = NSRunningApplication(processIdentifier: key.pid)
+                let resolvedBundleID = app?.bundleIdentifier ?? item.snapshot.bundleIdentifier
+                bundleIDCache[key] = resolvedBundleID
+
+                if let localized = app?.localizedName, !localized.isEmpty {
+                    displayNames[key] = localized
+                } else {
+                    displayNames[key] = item.snapshot.name
+                }
+
+                if let icon = app?.icon {
+                    appIcons[key] = icon
+                }
+                bundleID = resolvedBundleID
+            }
+
+            let enrichedSnapshot = ProcessSnapshot(
+                key: item.snapshot.key,
+                uid: item.snapshot.uid,
+                ppid: item.snapshot.ppid,
+                name: item.snapshot.name,
+                executablePath: item.snapshot.executablePath,
+                arguments: item.snapshot.arguments,
+                bundleIdentifier: bundleID,
+                userTimeNs: item.snapshot.userTimeNs,
+                systemTimeNs: item.snapshot.systemTimeNs,
+                physicalFootprintBytes: item.snapshot.physicalFootprintBytes,
+                idleWakeups: item.snapshot.idleWakeups,
+                diskReadBytes: item.snapshot.diskReadBytes,
+                diskWriteBytes: item.snapshot.diskWriteBytes,
+                sampledAt: item.snapshot.sampledAt
+            )
+            enrichedProcesses.append(
+                ProcessMetrics(
+                    snapshot: enrichedSnapshot,
+                    cpuPercent: item.cpuPercent,
+                    memoryBytes: item.memoryBytes,
+                    estimatedEnergy: item.estimatedEnergy,
+                    isBaseline: item.isBaseline
+                )
+            )
+        }
+
+        // Prune caches for exited processes
+        bundleIDCache = bundleIDCache.filter { liveKeys.contains($0.key) }
+        appIcons = appIcons.filter { liveKeys.contains($0.key) }
+        displayNames = displayNames.filter { liveKeys.contains($0.key) }
+
+        processes = enrichedProcesses
+        if let scannedPorts = batch.ports {
+            ports = scannedPorts
+        }
+
+        reEvaluateAlerts(now: batch.timestamp, sendNotifications: true)
+    }
+
+    private func reEvaluateAlerts(now: Date, sendNotifications: Bool) {
+        let evaluation = alertEngine.evaluate(
+            metrics: processes,
+            now: now,
+            settings: settings
+        )
+        activeAlerts = evaluation.activeAlerts
+
+        if sendNotifications {
+            for event in evaluation.firedEvents {
+                let name = displayNames[event.processKey] ?? event.processName
+                notificationService.sendAlert(event, displayName: name)
+            }
+        }
+    }
+
+    // MARK: - Timers & System Observers
+
+    private func registerSystemObservers() {
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        let sleepObserver = workspaceCenter.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isDisplayAsleep = true
+                self?.scheduleTimer()
+            }
+        }
+        let wakeObserver = workspaceCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isDisplayAsleep = false
+                self?.scheduleTimer()
+                self?.refreshNow(scanPorts: self?.isPopoverOpen)
+            }
+        }
+        workspaceObservers = [sleepObserver, wakeObserver]
+
+        powerObserver = NotificationCenter.default.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+                self?.scheduleTimer()
+            }
+        }
+    }
+
+    private func currentSamplingInterval() -> TimeInterval? {
+        if isDisplayAsleep {
+            return nil
+        }
+        if acceleratedTicksRemaining > 0 {
+            return 0.5
+        }
+        if isPopoverOpen {
+            return 2.0
+        }
+        return isLowPowerMode ? 30.0 : 10.0
+    }
+
+    private func scheduleTimer() {
+        timer?.invalidate()
+        timer = nil
+
+        guard let interval = currentSamplingInterval() else { return }
+
+        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.acceleratedTicksRemaining > 0 {
+                    self.acceleratedTicksRemaining -= 1
+                    if self.acceleratedTicksRemaining == 0 {
+                        self.scheduleTimer()
+                    }
+                }
+                self.refreshNow(scanPorts: self.isPopoverOpen)
+            }
+        }
+        timer?.tolerance = interval * 0.1
+    }
+}
