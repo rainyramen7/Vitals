@@ -18,15 +18,20 @@ public struct PortScanner: Sendable {
 
         var seen = Set<DedupKey>()
         var results: [ListeningPort] = []
+        var fdBuffer = [proc_fdinfo](repeating: proc_fdinfo(), count: 512)
 
         for snapshot in snapshots where snapshot.uid == currentUID {
             let pid = snapshot.key.pid
-            let fds = listFileDescriptors(for: pid)
-            guard !fds.isEmpty else {
+            let fdCount = fillFileDescriptors(for: pid, into: &fdBuffer)
+            guard fdCount > 0 else {
                 continue
             }
 
-            for fd in fds where fd.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) {
+            for index in 0..<fdCount {
+                let fd = fdBuffer[index]
+                guard fd.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) else {
+                    continue
+                }
                 var socketInfo = socket_fdinfo()
                 let socketInfoSize = Int32(MemoryLayout<socket_fdinfo>.size)
                 let readSize = proc_pidfdinfo(
@@ -77,6 +82,7 @@ public struct PortScanner: Sendable {
                 results.append(
                     ListeningPort(
                         id: id,
+                        processKey: snapshot.key,
                         pid: pid,
                         processName: snapshot.name,
                         executablePath: snapshot.executablePath,
@@ -99,35 +105,29 @@ public struct PortScanner: Sendable {
         return results
     }
 
-    private func listFileDescriptors(for pid: pid_t) -> [proc_fdinfo] {
+    private func fillFileDescriptors(for pid: pid_t, into buffer: inout [proc_fdinfo]) -> Int {
         let fdSize = MemoryLayout<proc_fdinfo>.size
-        var bytesNeeded = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-        guard bytesNeeded > 0 else {
-            return []
-        }
 
         for _ in 0..<4 {
-            let bufferedBytes = Int(Double(bytesNeeded) * 1.25) + fdSize * 8
-            let capacity = max(bufferedBytes / fdSize, 1)
-            var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: capacity)
-            let bufferByteSize = Int32(capacity * fdSize)
-            let actualBytes = fds.withUnsafeMutableBytes { buffer -> Int32 in
-                guard let base = buffer.baseAddress else { return -1 }
+            let bufferByteSize = Int32(buffer.count * fdSize)
+            let actualBytes = buffer.withUnsafeMutableBytes { rawBuffer -> Int32 in
+                guard let base = rawBuffer.baseAddress else { return -1 }
                 return proc_pidinfo(pid, PROC_PIDLISTFDS, 0, base, bufferByteSize)
             }
 
             guard actualBytes > 0 else {
-                return []
+                return 0
             }
 
-            let count = Int(actualBytes) / fdSize
             if actualBytes < bufferByteSize {
-                return Array(fds.prefix(count))
+                return Int(actualBytes) / fdSize
             }
-            bytesNeeded = Int32(bufferByteSize)
+
+            let newCapacity = max(buffer.count * 2, 512)
+            buffer = [proc_fdinfo](repeating: proc_fdinfo(), count: newCapacity)
         }
 
-        return []
+        return 0
     }
 
     private func formatIPv4Address(_ addr: in_addr) -> String {

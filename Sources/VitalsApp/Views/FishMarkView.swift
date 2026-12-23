@@ -79,7 +79,26 @@ struct FishMarkView: View {
 }
 
 enum FishMenuBarIcon {
+    private struct CacheKey: Hashable {
+        let hasAlert: Bool
+        let isDarkMenuBar: Bool
+    }
+
+    @MainActor
+    private static var cache: [CacheKey: NSImage] = [:]
+
+    @MainActor
     static func render(hasAlert: Bool, isDarkMenuBar: Bool) -> NSImage {
+        let key = CacheKey(hasAlert: hasAlert, isDarkMenuBar: isDarkMenuBar)
+        if let cached = cache[key] {
+            return cached
+        }
+        let image = makeImage(hasAlert: hasAlert, isDarkMenuBar: isDarkMenuBar)
+        cache[key] = image
+        return image
+    }
+
+    private static func makeImage(hasAlert: Bool, isDarkMenuBar: Bool) -> NSImage {
         let canvasSize = NSSize(width: 24, height: 14)
         let image = NSImage(size: canvasSize, flipped: true) { rect in
             let color: NSColor = hasAlert

@@ -10,6 +10,7 @@ struct TerminationConfirmation: Identifiable, Equatable, Sendable {
     let name: String
     let action: TerminationAction
     let reason: String
+    let expectedStartTimeNs: UInt64?
 
     init(
         id: UUID = UUID(),
@@ -17,7 +18,8 @@ struct TerminationConfirmation: Identifiable, Equatable, Sendable {
         uid: uid_t,
         name: String,
         action: TerminationAction,
-        reason: String
+        reason: String,
+        expectedStartTimeNs: UInt64? = nil
     ) {
         self.id = id
         self.pid = pid
@@ -25,6 +27,7 @@ struct TerminationConfirmation: Identifiable, Equatable, Sendable {
         self.name = name
         self.action = action
         self.reason = reason
+        self.expectedStartTimeNs = expectedStartTimeNs
     }
 }
 
@@ -69,8 +72,10 @@ private final class SamplingWorker: @unchecked Sendable {
 final class MonitorController: ObservableObject {
     @Published private(set) var hostMetrics: HostMetrics
     @Published private(set) var processes: [ProcessMetrics] = []
+    @Published private(set) var topProcesses: [ProcessMetrics] = []
     @Published private(set) var ports: [ListeningPort] = []
     @Published private(set) var activeAlerts: [ActiveAlert] = []
+    @Published private(set) var hasActiveAlert: Bool = false
     @Published var settings: AlertSettings
     @Published var pendingConfirmation: TerminationConfirmation?
     @Published var lastError: String?
@@ -139,7 +144,8 @@ final class MonitorController: ObservableObject {
                     pid: target.snapshot.key.pid,
                     uid: target.snapshot.uid,
                     name: self.displayNames[target.snapshot.key] ?? target.snapshot.name,
-                    action: .gracefulQuit
+                    action: .gracefulQuit,
+                    expectedStartTimeNs: target.snapshot.key.startTimeNs
                 )
             }
         }
@@ -152,7 +158,7 @@ final class MonitorController: ObservableObject {
 
         registerSystemObservers()
         scheduleTimer()
-        refreshNow(scanPorts: true)
+        refreshNow(scanPorts: false)
     }
 
     deinit {
@@ -173,6 +179,7 @@ final class MonitorController: ObservableObject {
         isPopoverOpen = open
         scheduleTimer()
         if open {
+            populateMissingAppIcons()
             notificationService.refreshAuthorizationStatus()
             refreshNow(scanPorts: true)
         }
@@ -196,7 +203,13 @@ final class MonitorController: ObservableObject {
 
     // MARK: - Termination
 
-    func requestTermination(pid: pid_t, uid: uid_t, name: String, action: TerminationAction) {
+    func requestTermination(
+        pid: pid_t,
+        uid: uid_t,
+        name: String,
+        action: TerminationAction,
+        expectedStartTimeNs: UInt64? = nil
+    ) {
         lastError = nil
         let policy = processController.policy(pid: pid, uid: uid, name: name, action: action)
         switch policy {
@@ -208,25 +221,50 @@ final class MonitorController: ObservableObject {
                 uid: uid,
                 name: name,
                 action: action,
-                reason: reason
+                reason: reason,
+                expectedStartTimeNs: expectedStartTimeNs
             )
         case .allowed:
-            executeTermination(pid: pid, uid: uid, name: name, action: action)
+            executeTermination(
+                pid: pid,
+                uid: uid,
+                name: name,
+                action: action,
+                expectedStartTimeNs: expectedStartTimeNs
+            )
         }
     }
 
     func confirmPendingTermination() {
         guard let pending = pendingConfirmation else { return }
         pendingConfirmation = nil
-        executeTermination(pid: pending.pid, uid: pending.uid, name: pending.name, action: pending.action)
+        executeTermination(
+            pid: pending.pid,
+            uid: pending.uid,
+            name: pending.name,
+            action: pending.action,
+            expectedStartTimeNs: pending.expectedStartTimeNs
+        )
     }
 
     func cancelPendingTermination() {
         pendingConfirmation = nil
     }
 
-    private func executeTermination(pid: pid_t, uid: uid_t, name: String, action: TerminationAction) {
-        let result = processController.terminate(pid: pid, uid: uid, name: name, action: action)
+    private func executeTermination(
+        pid: pid_t,
+        uid: uid_t,
+        name: String,
+        action: TerminationAction,
+        expectedStartTimeNs: UInt64?
+    ) {
+        let result = processController.terminate(
+            pid: pid,
+            uid: uid,
+            name: name,
+            action: action,
+            expectedStartTimeNs: expectedStartTimeNs
+        )
         switch result {
         case .succeeded:
             lastError = nil
@@ -248,7 +286,9 @@ final class MonitorController: ObservableObject {
         let rule = settingsStore.makeIgnoreRule(for: metrics, displayName: name)
         addIgnoreRule(rule)
         alertEngine.dismiss(processKey: key)
-        activeAlerts.removeAll { $0.processKey == key }
+        var nextAlerts = activeAlerts
+        nextAlerts.removeAll { $0.processKey == key }
+        setActiveAlerts(nextAlerts)
     }
 
     func ignoreAlert(_ event: AlertEvent) {
@@ -279,12 +319,16 @@ final class MonitorController: ObservableObject {
         let rule = settingsStore.makeIgnoreRule(for: metrics, displayName: name)
         addIgnoreRule(rule)
         alertEngine.dismiss(processKey: event.processKey)
-        activeAlerts.removeAll { $0.processKey == event.processKey }
+        var nextAlerts = activeAlerts
+        nextAlerts.removeAll { $0.processKey == event.processKey }
+        setActiveAlerts(nextAlerts)
     }
 
     func dismissAlert(processKey: ProcessKey) {
         alertEngine.dismiss(processKey: processKey)
-        activeAlerts.removeAll { $0.processKey == processKey }
+        var nextAlerts = activeAlerts
+        nextAlerts.removeAll { $0.processKey == processKey }
+        setActiveAlerts(nextAlerts)
     }
 
     func setSnooze(_ until: Date?) {
@@ -292,6 +336,15 @@ final class MonitorController: ObservableObject {
         updated.snoozedUntil = until
         settings = updated
         settingsStore.save(updated)
+    }
+
+    func updateThresholdsInMemory(_ thresholds: AlertThresholds) {
+        settings.thresholds = thresholds
+    }
+
+    func commitSettings() {
+        settingsStore.save(settings)
+        reEvaluateAlerts(now: Date(), sendNotifications: false)
     }
 
     func updateThresholds(_ thresholds: AlertThresholds) {
@@ -366,6 +419,10 @@ final class MonitorController: ObservableObject {
             let bundleID: String?
             if let cachedBundle = bundleIDCache[key] {
                 bundleID = cachedBundle
+                if isPopoverOpen && appIcons[key] == nil,
+                   let icon = NSRunningApplication(processIdentifier: key.pid)?.icon {
+                    appIcons[key] = icon
+                }
             } else {
                 let app = NSRunningApplication(processIdentifier: key.pid)
                 let resolvedBundleID = app?.bundleIdentifier ?? item.snapshot.bundleIdentifier
@@ -377,7 +434,7 @@ final class MonitorController: ObservableObject {
                     displayNames[key] = item.snapshot.name
                 }
 
-                if let icon = app?.icon {
+                if isPopoverOpen, let icon = app?.icon {
                     appIcons[key] = icon
                 }
                 bundleID = resolvedBundleID
@@ -410,17 +467,77 @@ final class MonitorController: ObservableObject {
             )
         }
 
-        // Prune caches for exited processes
-        bundleIDCache = bundleIDCache.filter { liveKeys.contains($0.key) }
-        appIcons = appIcons.filter { liveKeys.contains($0.key) }
-        displayNames = displayNames.filter { liveKeys.contains($0.key) }
+        // Prune caches for exited processes only when stale keys exist
+        pruneDictionaryInPlace(&bundleIDCache, keeping: liveKeys)
+        pruneDictionaryInPlace(&appIcons, keeping: liveKeys)
+        pruneDictionaryInPlace(&displayNames, keeping: liveKeys)
 
         processes = enrichedProcesses
+        topProcesses = Self.selectTopProcesses(from: enrichedProcesses, limit: 3)
         if let scannedPorts = batch.ports {
             ports = scannedPorts
         }
 
         reEvaluateAlerts(now: batch.timestamp, sendNotifications: true)
+    }
+
+    private func populateMissingAppIcons() {
+        for process in processes {
+            let key = process.snapshot.key
+            guard appIcons[key] == nil else { continue }
+            if let icon = NSRunningApplication(processIdentifier: key.pid)?.icon {
+                appIcons[key] = icon
+            }
+        }
+    }
+
+    private func pruneDictionaryInPlace<Value>(_ dictionary: inout [ProcessKey: Value], keeping liveKeys: Set<ProcessKey>) {
+        if dictionary.isEmpty { return }
+        if liveKeys.isEmpty {
+            dictionary.removeAll(keepingCapacity: true)
+            return
+        }
+        guard dictionary.count != liveKeys.count else { return }
+        let staleKeys = dictionary.keys.filter { !liveKeys.contains($0) }
+        guard !staleKeys.isEmpty else { return }
+        for key in staleKeys {
+            dictionary.removeValue(forKey: key)
+        }
+    }
+
+    private static func selectTopProcesses(from processes: [ProcessMetrics], limit: Int) -> [ProcessMetrics] {
+        guard limit > 0 else { return [] }
+        var top: [ProcessMetrics] = []
+        top.reserveCapacity(min(limit, processes.count))
+
+        for candidate in processes {
+            var insertIndex = top.count
+            for i in 0..<top.count {
+                let current = top[i]
+                let isBetter = candidate.cpuPercent > current.cpuPercent
+                    || (candidate.cpuPercent == current.cpuPercent && candidate.memoryBytes > current.memoryBytes)
+                if isBetter {
+                    insertIndex = i
+                    break
+                }
+            }
+            if insertIndex < limit {
+                top.insert(candidate, at: insertIndex)
+                if top.count > limit {
+                    top.removeLast()
+                }
+            }
+        }
+
+        return top
+    }
+
+    private func setActiveAlerts(_ next: [ActiveAlert]) {
+        activeAlerts = next
+        let nextHasAlert = !next.isEmpty
+        if hasActiveAlert != nextHasAlert {
+            hasActiveAlert = nextHasAlert
+        }
     }
 
     private func reEvaluateAlerts(now: Date, sendNotifications: Bool) {
@@ -429,7 +546,7 @@ final class MonitorController: ObservableObject {
             now: now,
             settings: settings
         )
-        activeAlerts = evaluation.activeAlerts
+        setActiveAlerts(evaluation.activeAlerts)
 
         if sendNotifications {
             for event in evaluation.firedEvents {
@@ -509,6 +626,6 @@ final class MonitorController: ObservableObject {
                 self.refreshNow(scanPorts: self.isPopoverOpen)
             }
         }
-        timer?.tolerance = interval * 0.1
+        timer?.tolerance = isPopoverOpen ? interval * 0.1 : interval * 0.35
     }
 }

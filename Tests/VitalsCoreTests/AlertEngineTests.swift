@@ -321,6 +321,39 @@ struct AlertEngineTests {
         #expect(eval631.activeAlerts.count == 1)
     }
 
+    @Test("Dismissed alert stays dismissed during global snooze and clears on recovery")
+    func dismissStaysDismissedDuringGlobalSnoozeAndClearsOnRecovery() {
+        var engine = AlertEngine()
+        let snoozedSettings = AlertSettings(
+            thresholds: AlertThresholds(sustainedDurationSeconds: 30.0, cooldownSeconds: 600.0),
+            snoozedUntil: Self.baseDate.addingTimeInterval(3600)
+        )
+        let key = ProcessKey(pid: 4002, startTimeNs: 100)
+
+        let _ = engine.evaluate(metrics: [makeMetrics(pid: 4002, cpuPercent: 95.0, at: 0)], now: Self.baseDate, settings: snoozedSettings)
+        let eval30 = engine.evaluate(metrics: [makeMetrics(pid: 4002, cpuPercent: 95.0, at: 30)], now: Self.baseDate.addingTimeInterval(30), settings: snoozedSettings)
+        #expect(eval30.firedEvents.isEmpty)
+        #expect(eval30.activeAlerts.count == 1)
+
+        engine.dismiss(processKey: key)
+
+        // Subsequent ticks during snooze must keep it dismissed
+        let eval40 = engine.evaluate(metrics: [makeMetrics(pid: 4002, cpuPercent: 95.0, at: 40)], now: Self.baseDate.addingTimeInterval(40), settings: snoozedSettings)
+        #expect(eval40.firedEvents.isEmpty)
+        #expect(eval40.activeAlerts.isEmpty)
+
+        let eval50 = engine.evaluate(metrics: [makeMetrics(pid: 4002, cpuPercent: 95.0, at: 50)], now: Self.baseDate.addingTimeInterval(50), settings: snoozedSettings)
+        #expect(eval50.firedEvents.isEmpty)
+        #expect(eval50.activeAlerts.isEmpty)
+
+        // Recovery clears dismissal so a fresh breach can show again
+        let _ = engine.evaluate(metrics: [makeMetrics(pid: 4002, cpuPercent: 10.0, at: 60)], now: Self.baseDate.addingTimeInterval(60), settings: snoozedSettings)
+        let _ = engine.evaluate(metrics: [makeMetrics(pid: 4002, cpuPercent: 95.0, at: 70)], now: Self.baseDate.addingTimeInterval(70), settings: snoozedSettings)
+        let eval100 = engine.evaluate(metrics: [makeMetrics(pid: 4002, cpuPercent: 95.0, at: 100)], now: Self.baseDate.addingTimeInterval(100), settings: snoozedSettings)
+        #expect(eval100.firedEvents.isEmpty)
+        #expect(eval100.activeAlerts.count == 1)
+    }
+
     @Test("Baseline samples skip CPU and energy but still evaluate memory")
     func baselineSkipsCPUAndEnergyButEvaluatesMemory() {
         var engine = AlertEngine()

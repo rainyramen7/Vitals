@@ -9,13 +9,17 @@ struct VitalsApp: App {
         MenuBarExtra {
             PopoverRootView(controller: controller)
         } label: {
-            Image(
-                nsImage: FishMenuBarIcon.render(
-                    hasAlert: !controller.activeAlerts.isEmpty,
-                    isDarkMenuBar: colorScheme == .dark
-                )
-            )
+            MenuBarIconLabel(hasAlert: controller.hasActiveAlert, isDarkMenuBar: colorScheme == .dark)
         }
         .menuBarExtraStyle(.window)
+    }
+}
+
+private struct MenuBarIconLabel: View, Equatable {
+    let hasAlert: Bool
+    let isDarkMenuBar: Bool
+
+    var body: some View {
+        Image(nsImage: FishMenuBarIcon.render(hasAlert: hasAlert, isDarkMenuBar: isDarkMenuBar))
     }
 }

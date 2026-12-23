@@ -18,7 +18,7 @@ SWIFT_BUILD_ARGS=(-c release)
 
 if [[ -n "${VITALS_SWIFT_BUILD_FLAGS:-}" ]]; then
     read -r -a EXTRA_ENV_FLAGS <<< "$VITALS_SWIFT_BUILD_FLAGS"
-    SWIFT_BUILD_ARGS+=("${EXTRA_ENV_FLAGS[@]}")
+    SWIFT_BUILD_ARGS+=(${EXTRA_ENV_FLAGS[@]+"${EXTRA_ENV_FLAGS[@]}"})
 fi
 
 for arg in "$@"; do

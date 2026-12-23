@@ -2,11 +2,20 @@ import Darwin
 import Foundation
 
 public final class SystemSampler: @unchecked Sendable {
+    private struct CachedMetadata {
+        let rawName: String
+        let executablePath: String
+        let arguments: [String]
+    }
+
     private let currentUID: uid_t
     private let timebaseNumer: UInt32
     private let timebaseDenom: UInt32
     private let lock = NSLock()
-    private var argvCache: [ProcessKey: [String]] = [:]
+    private var metadataCache: [ProcessKey: CachedMetadata] = [:]
+    private var argScratchBuffer: [UInt8]
+    private var pathScratchBuffer: [UInt8]
+    private var pidScratchBuffer: [pid_t] = []
 
     public init(currentUID: uid_t = getuid()) {
         self.currentUID = currentUID
@@ -20,6 +29,18 @@ public final class SystemSampler: @unchecked Sendable {
             self.timebaseNumer = 1
             self.timebaseDenom = 1
         }
+
+        var maxArgsSize: Int32 = 0
+        var argMaxMib: [Int32] = [CTL_KERN, KERN_ARGMAX]
+        var argMaxLen = MemoryLayout<Int32>.size
+        let resolvedArgMax: Int
+        if sysctl(&argMaxMib, 2, &maxArgsSize, &argMaxLen, nil, 0) == 0 && maxArgsSize > 0 {
+            resolvedArgMax = min(max(Int(maxArgsSize), 4_096), 4 * 1_024 * 1_024)
+        } else {
+            resolvedArgMax = 262_144
+        }
+        self.argScratchBuffer = [UInt8](repeating: 0, count: resolvedArgMax)
+        self.pathScratchBuffer = [UInt8](repeating: 0, count: Int(4 * MAXPATHLEN))
     }
 
     public func sampleProcesses(now: Date = Date()) -> [ProcessSnapshot] {
@@ -53,9 +74,10 @@ public final class SystemSampler: @unchecked Sendable {
             let key = ProcessKey(pid: pid, startTimeNs: startTimeNs)
             activeKeys.insert(key)
 
-            let name = Self.extractProcessName(from: taskInfo.pbsd)
-            let executablePath = Self.readExecutablePath(for: pid)
-            let arguments = readCachedArguments(for: key)
+            let rawName = Self.extractProcessName(from: taskInfo.pbsd)
+            let metadata = readCachedMetadata(for: key, rawName: rawName)
+            let executablePath = metadata.executablePath
+            let arguments = metadata.arguments
 
             var rusage = rusage_info_v4()
             let rusageResult = withUnsafeMutablePointer(to: &rusage) { pointer in
@@ -91,7 +113,7 @@ public final class SystemSampler: @unchecked Sendable {
                 key: key,
                 uid: uid,
                 ppid: pid_t(taskInfo.pbsd.pbi_ppid),
-                name: name.isEmpty ? URL(fileURLWithPath: executablePath).lastPathComponent : name,
+                name: rawName.isEmpty ? URL(fileURLWithPath: executablePath).lastPathComponent : rawName,
                 executablePath: executablePath,
                 arguments: arguments,
                 bundleIdentifier: nil,
@@ -195,11 +217,16 @@ public final class SystemSampler: @unchecked Sendable {
             return []
         }
 
+        lock.lock()
+        defer { lock.unlock() }
+
         for _ in 0..<4 {
             let bufferedCount = Int(Double(capacity) * 1.25) + 16
-            let byteCount = bufferedCount * MemoryLayout<pid_t>.stride
-            var pids = [pid_t](repeating: 0, count: bufferedCount)
-            let returnedCount = pids.withUnsafeMutableBytes { buffer -> Int32 in
+            if pidScratchBuffer.count < bufferedCount {
+                pidScratchBuffer = [pid_t](repeating: 0, count: bufferedCount)
+            }
+            let byteCount = pidScratchBuffer.count * MemoryLayout<pid_t>.stride
+            let returnedCount = pidScratchBuffer.withUnsafeMutableBytes { buffer -> Int32 in
                 guard let base = buffer.baseAddress else { return -1 }
                 return proc_listallpids(base, Int32(byteCount))
             }
@@ -209,35 +236,49 @@ public final class SystemSampler: @unchecked Sendable {
             }
 
             let count = Int(returnedCount)
-            if count < bufferedCount {
-                return Array(pids.prefix(count))
+            if count < pidScratchBuffer.count {
+                return Array(pidScratchBuffer.prefix(count))
             }
-            capacity = bufferedCount
+            capacity = pidScratchBuffer.count
         }
 
         return []
     }
 
-    private func readCachedArguments(for key: ProcessKey) -> [String] {
+    private func readCachedMetadata(for key: ProcessKey, rawName: String) -> CachedMetadata {
         lock.lock()
-        if let cached = argvCache[key] {
-            lock.unlock()
+        defer { lock.unlock() }
+
+        if let cached = metadataCache[key], cached.rawName == rawName {
             return cached
         }
-        lock.unlock()
 
-        let parsed = Self.readProcessArguments(for: key.pid)
-
-        lock.lock()
-        argvCache[key] = parsed
-        lock.unlock()
-        return parsed
+        let executablePath = readExecutablePathLocked(for: key.pid)
+        let arguments = readProcessArgumentsLocked(for: key.pid)
+        let entry = CachedMetadata(
+            rawName: rawName,
+            executablePath: executablePath,
+            arguments: arguments
+        )
+        metadataCache[key] = entry
+        return entry
     }
 
     private func pruneCache(keeping activeKeys: Set<ProcessKey>) {
         lock.lock()
-        argvCache = argvCache.filter { activeKeys.contains($0.key) }
-        lock.unlock()
+        defer { lock.unlock() }
+
+        if activeKeys.isEmpty {
+            metadataCache.removeAll(keepingCapacity: true)
+            return
+        }
+        guard metadataCache.count != activeKeys.count else {
+            return
+        }
+        let staleKeys = metadataCache.keys.filter { !activeKeys.contains($0) }
+        for key in staleKeys {
+            metadataCache.removeValue(forKey: key)
+        }
     }
 
     private static func extractProcessName(from bsdInfo: proc_bsdinfo) -> String {
@@ -255,35 +296,32 @@ public final class SystemSampler: @unchecked Sendable {
         }
     }
 
-    private static func readExecutablePath(for pid: pid_t) -> String {
-        let bufferSize = Int(4 * MAXPATHLEN)
-        var buffer = [CChar](repeating: 0, count: bufferSize)
-        let length = proc_pidpath(pid, &buffer, UInt32(bufferSize))
+    private func readExecutablePathLocked(for pid: pid_t) -> String {
+        let bufferSize = pathScratchBuffer.count
+        let length = pathScratchBuffer.withUnsafeMutableBytes { rawBuffer -> Int32 in
+            guard let base = rawBuffer.baseAddress else { return -1 }
+            return proc_pidpath(pid, base, UInt32(bufferSize))
+        }
         guard length > 0 else {
             return ""
         }
-        let endIndex = buffer.firstIndex(of: 0) ?? Int(length)
-        let utf8Bytes = buffer[..<endIndex].map { UInt8(bitPattern: $0) }
-        return String(decoding: utf8Bytes, as: UTF8.self)
+        let limit = min(Int(length), bufferSize)
+        let endIndex = pathScratchBuffer[..<limit].firstIndex(of: 0) ?? limit
+        return String(decoding: pathScratchBuffer[..<endIndex], as: UTF8.self)
     }
 
-    private static func readProcessArguments(for pid: pid_t) -> [String] {
-        var maxArgsSize: Int32 = 0
-        var argMaxMib: [Int32] = [CTL_KERN, KERN_ARGMAX]
-        var argMaxLen = MemoryLayout<Int32>.size
-        if sysctl(&argMaxMib, 2, &maxArgsSize, &argMaxLen, nil, 0) != 0 || maxArgsSize <= 0 {
-            return []
-        }
-
+    private func readProcessArgumentsLocked(for pid: pid_t) -> [String] {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
-        var size = Int(maxArgsSize)
-        var buffer = [UInt8](repeating: 0, count: size)
-        let result = sysctl(&mib, 3, &buffer, &size, nil, 0)
+        var size = argScratchBuffer.count
+        let result = argScratchBuffer.withUnsafeMutableBytes { rawBuffer -> Int32 in
+            guard let base = rawBuffer.baseAddress else { return -1 }
+            return sysctl(&mib, 3, base, &size, nil, 0)
+        }
         guard result == 0, size > MemoryLayout<Int32>.size else {
             return []
         }
 
-        let argc = buffer.withUnsafeBytes { rawBuffer -> Int32 in
+        let argc = argScratchBuffer.withUnsafeBytes { rawBuffer -> Int32 in
             rawBuffer.loadUnaligned(as: Int32.self)
         }
         guard argc > 0 else {
@@ -292,11 +330,11 @@ public final class SystemSampler: @unchecked Sendable {
 
         var index = MemoryLayout<Int32>.size
         // Skip executable path string
-        while index < size && buffer[index] != 0 {
+        while index < size && argScratchBuffer[index] != 0 {
             index += 1
         }
         // Skip trailing NUL padding after executable path
-        while index < size && buffer[index] == 0 {
+        while index < size && argScratchBuffer[index] == 0 {
             index += 1
         }
 
@@ -305,11 +343,11 @@ public final class SystemSampler: @unchecked Sendable {
 
         while index < size && args.count < Int(argc) {
             let start = index
-            while index < size && buffer[index] != 0 {
+            while index < size && argScratchBuffer[index] != 0 {
                 index += 1
             }
             if index > start {
-                args.append(String(decoding: buffer[start..<index], as: UTF8.self))
+                args.append(String(decoding: argScratchBuffer[start..<index], as: UTF8.self))
             }
             index += 1
         }

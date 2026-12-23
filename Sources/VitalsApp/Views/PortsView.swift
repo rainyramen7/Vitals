@@ -76,7 +76,7 @@ struct PortsView: View {
     }
 
     private func portRow(_ port: ListeningPort) -> some View {
-        let matchedProcess = controller.processes.first(where: { $0.snapshot.key.pid == port.pid })
+        let matchedProcess = controller.processes.first(where: { $0.snapshot.key == port.processKey })
         let displayName = matchedProcess.flatMap { controller.displayNames[$0.snapshot.key] } ?? port.processName
         let argsString = port.arguments.count > 1 ? port.arguments.dropFirst().joined(separator: " ") : ""
         let canOpenInBrowser = isLocalBrowserBind(port.address)
@@ -158,7 +158,8 @@ struct PortsView: View {
                         pid: target.snapshot.key.pid,
                         uid: target.snapshot.uid,
                         name: displayName,
-                        action: .gracefulQuit
+                        action: .gracefulQuit,
+                        expectedStartTimeNs: target.snapshot.key.startTimeNs
                     )
                 }
                 .buttonStyle(VitalsRowButtonStyle())
@@ -171,7 +172,8 @@ struct PortsView: View {
                         pid: target.snapshot.key.pid,
                         uid: target.snapshot.uid,
                         name: displayName,
-                        action: .forceKill
+                        action: .forceKill,
+                        expectedStartTimeNs: target.snapshot.key.startTimeNs
                     )
                 }
                 .buttonStyle(VitalsRowButtonStyle(isEmphasized: true))

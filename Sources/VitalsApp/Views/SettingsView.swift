@@ -72,7 +72,7 @@ struct SettingsView: View {
                     set: { newValue in
                         var updated = controller.settings.thresholds
                         updated.cpuPercent = newValue
-                        controller.updateThresholds(updated)
+                        controller.updateThresholdsInMemory(updated)
                     }
                 ),
                 range: 10...100,
@@ -88,7 +88,7 @@ struct SettingsView: View {
                     set: { newValue in
                         var updated = controller.settings.thresholds
                         updated.memoryGB = newValue
-                        controller.updateThresholds(updated)
+                        controller.updateThresholdsInMemory(updated)
                     }
                 ),
                 range: 0.5...32,
@@ -104,7 +104,7 @@ struct SettingsView: View {
                     set: { newValue in
                         var updated = controller.settings.thresholds
                         updated.energyScore = newValue
-                        controller.updateThresholds(updated)
+                        controller.updateThresholdsInMemory(updated)
                     }
                 ),
                 range: 10...200,
@@ -120,7 +120,7 @@ struct SettingsView: View {
                     set: { newValue in
                         var updated = controller.settings.thresholds
                         updated.sustainedDurationSeconds = newValue
-                        controller.updateThresholds(updated)
+                        controller.updateThresholdsInMemory(updated)
                     }
                 ),
                 range: 10...180,
@@ -136,7 +136,7 @@ struct SettingsView: View {
                     set: { newMinutes in
                         var updated = controller.settings.thresholds
                         updated.cooldownSeconds = newMinutes * 60.0
-                        controller.updateThresholds(updated)
+                        controller.updateThresholdsInMemory(updated)
                     }
                 ),
                 range: 1...60,
@@ -165,9 +165,18 @@ struct SettingsView: View {
                     .foregroundStyle(accent)
             }
 
-            Slider(value: value, in: range, step: step)
-                .controlSize(.small)
-                .tint(accent)
+            Slider(
+                value: value,
+                in: range,
+                step: step,
+                onEditingChanged: { editing in
+                    if !editing {
+                        controller.commitSettings()
+                    }
+                }
+            )
+            .controlSize(.small)
+            .tint(accent)
         }
     }
 

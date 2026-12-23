@@ -35,17 +35,20 @@ public struct ProcessController: Sendable {
     private let selfPID: pid_t
     private let signalSender: @Sendable (pid_t, Int32) -> Int32
     private let appTerminator: @Sendable (pid_t) -> Bool
+    private let processStartTimeProvider: @Sendable (pid_t) -> UInt64?
 
     public init(
         currentUID: uid_t = getuid(),
         selfPID: pid_t = getpid(),
         signalSender: @escaping @Sendable (pid_t, Int32) -> Int32 = { kill($0, $1) },
-        appTerminator: @escaping @Sendable (pid_t) -> Bool = { _ in false }
+        appTerminator: @escaping @Sendable (pid_t) -> Bool = { _ in false },
+        processStartTimeProvider: @escaping @Sendable (pid_t) -> UInt64? = { Self.readProcessStartTimeNs(for: $0) }
     ) {
         self.currentUID = currentUID
         self.selfPID = selfPID
         self.signalSender = signalSender
         self.appTerminator = appTerminator
+        self.processStartTimeProvider = processStartTimeProvider
     }
 
     public func policy(for snapshot: ProcessSnapshot, action: TerminationAction) -> TerminationPolicy {
@@ -76,10 +79,25 @@ public struct ProcessController: Sendable {
         return .allowed
     }
 
-    public func terminate(pid: pid_t, uid: uid_t, name: String, action: TerminationAction) -> TerminationResult {
+    public func terminate(
+        pid: pid_t,
+        uid: uid_t,
+        name: String,
+        action: TerminationAction,
+        expectedStartTimeNs: UInt64? = nil
+    ) -> TerminationResult {
         let currentPolicy = policy(pid: pid, uid: uid, name: name, action: action)
         if case .blocked(let reason) = currentPolicy {
             return .blocked(reason: reason)
+        }
+
+        if let expectedStartTimeNs {
+            guard let actualStartTimeNs = processStartTimeProvider(pid), actualStartTimeNs == expectedStartTimeNs else {
+                return .failed(
+                    code: ESRCH,
+                    message: "\(Self.processBaseName(name)) (PID \(pid)) exited or changed before it could be terminated."
+                )
+            }
         }
 
         switch action {
@@ -91,6 +109,18 @@ public struct ProcessController: Sendable {
         case .forceKill:
             return sendSignal(SIGKILL, to: pid)
         }
+    }
+
+    public static func readProcessStartTimeNs(for pid: pid_t) -> UInt64? {
+        var taskInfo = proc_taskallinfo()
+        let taskInfoSize = Int32(MemoryLayout<proc_taskallinfo>.size)
+        let readSize = proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0, &taskInfo, taskInfoSize)
+        guard readSize == taskInfoSize else {
+            return nil
+        }
+        let startSec = taskInfo.pbsd.pbi_start_tvsec
+        let startUsec = taskInfo.pbsd.pbi_start_tvusec
+        return startSec &* 1_000_000_000 &+ startUsec &* 1_000
     }
 
     private func sendSignal(_ sig: Int32, to pid: pid_t) -> TerminationResult {

@@ -19,13 +19,7 @@ struct DashboardView: View {
     }
 
     private var topProcesses: [ProcessMetrics] {
-        let sorted = controller.processes.sorted { lhs, rhs in
-            if lhs.cpuPercent != rhs.cpuPercent {
-                return lhs.cpuPercent > rhs.cpuPercent
-            }
-            return lhs.memoryBytes > rhs.memoryBytes
-        }
-        return Array(sorted.prefix(3))
+        controller.topProcesses
     }
 
     var body: some View {
@@ -207,7 +201,8 @@ struct DashboardView: View {
                         pid: target.snapshot.key.pid,
                         uid: target.snapshot.uid,
                         name: displayName,
-                        action: .gracefulQuit
+                        action: .gracefulQuit,
+                        expectedStartTimeNs: target.snapshot.key.startTimeNs
                     )
                 }
                 .buttonStyle(VitalsAlertActionButtonStyle())
@@ -263,7 +258,7 @@ struct DashboardView: View {
     }
 
     private func portRow(_ port: ListeningPort) -> some View {
-        let matchedProcess = controller.processes.first(where: { $0.snapshot.key.pid == port.pid })
+        let matchedProcess = controller.processes.first(where: { $0.snapshot.key == port.processKey })
         let label = VitalsFormat.processLabel(name: port.processName, arguments: port.arguments)
 
         return HStack(spacing: 8) {
@@ -288,7 +283,8 @@ struct DashboardView: View {
                     pid: target.snapshot.key.pid,
                     uid: target.snapshot.uid,
                     name: displayName,
-                    action: .gracefulQuit
+                    action: .gracefulQuit,
+                    expectedStartTimeNs: target.snapshot.key.startTimeNs
                 )
             }
             .buttonStyle(VitalsRowButtonStyle())

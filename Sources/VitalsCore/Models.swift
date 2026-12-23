@@ -133,6 +133,7 @@ public struct ProcessMetrics: Hashable, Codable, Sendable {
 
 public struct ListeningPort: Identifiable, Hashable, Codable, Sendable {
     public let id: String
+    public let processKey: ProcessKey
     public let pid: pid_t
     public let processName: String
     public let executablePath: String
@@ -143,6 +144,7 @@ public struct ListeningPort: Identifiable, Hashable, Codable, Sendable {
 
     public init(
         id: String,
+        processKey: ProcessKey,
         pid: pid_t,
         processName: String,
         executablePath: String,
@@ -152,6 +154,7 @@ public struct ListeningPort: Identifiable, Hashable, Codable, Sendable {
         isIPv6: Bool
     ) {
         self.id = id
+        self.processKey = processKey
         self.pid = pid
         self.processName = processName
         self.executablePath = executablePath

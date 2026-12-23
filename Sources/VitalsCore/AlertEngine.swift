@@ -168,7 +168,7 @@ public struct AlertEngine: Sendable {
                 inCooldown = false
             }
 
-            if !inCooldown {
+            if !inCooldown && !isSnoozed {
                 dismissedKeys.remove(key)
             }
 

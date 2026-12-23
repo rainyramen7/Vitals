@@ -232,7 +232,8 @@ struct ResourcesView: View {
                                 pid: key.pid,
                                 uid: process.snapshot.uid,
                                 name: name,
-                                action: .gracefulQuit
+                                action: .gracefulQuit,
+                                expectedStartTimeNs: key.startTimeNs
                             )
                         }
                         .buttonStyle(VitalsRowButtonStyle())
@@ -242,7 +243,8 @@ struct ResourcesView: View {
                                 pid: key.pid,
                                 uid: process.snapshot.uid,
                                 name: name,
-                                action: .forceKill
+                                action: .forceKill,
+                                expectedStartTimeNs: key.startTimeNs
                             )
                         }
                         .buttonStyle(VitalsRowButtonStyle(isEmphasized: true))

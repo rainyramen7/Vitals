@@ -308,4 +308,80 @@ struct ProcessControllerTests {
             Issue.record("Expected failed result with EPERM, got \(result)")
         }
     }
+
+    @Test func mismatchedStartTimeAbortsTerminationWithoutSignaling() {
+        let recorder = CallRecorder()
+        let controller = ProcessController(
+            currentUID: 501,
+            selfPID: 4242,
+            signalSender: { pid, sig in
+                recorder.recordSignal(pid: pid, sig: sig)
+                return 0
+            },
+            appTerminator: { pid in
+                recorder.recordAppTermination(pid: pid)
+                return true
+            },
+            processStartTimeProvider: { _ in 9_999 }
+        )
+
+        let graceful = controller.terminate(
+            pid: 777,
+            uid: 501,
+            name: "node",
+            action: .gracefulQuit,
+            expectedStartTimeNs: 1_000
+        )
+        if case .failed(let code, _) = graceful {
+            #expect(code == ESRCH)
+        } else {
+            Issue.record("Expected ESRCH failure on mismatched startTimeNs, got \(graceful)")
+        }
+
+        let forced = controller.terminate(
+            pid: 777,
+            uid: 501,
+            name: "node",
+            action: .forceKill,
+            expectedStartTimeNs: 1_000
+        )
+        if case .failed(let code, _) = forced {
+            #expect(code == ESRCH)
+        } else {
+            Issue.record("Expected ESRCH failure on mismatched startTimeNs, got \(forced)")
+        }
+
+        #expect(recorder.signals.isEmpty)
+        #expect(recorder.appTerminations.isEmpty)
+    }
+
+    @Test func matchingStartTimeAllowsTermination() {
+        let recorder = CallRecorder()
+        let controller = ProcessController(
+            currentUID: 501,
+            selfPID: 4242,
+            signalSender: { pid, sig in
+                recorder.recordSignal(pid: pid, sig: sig)
+                return 0
+            },
+            appTerminator: { pid in
+                recorder.recordAppTermination(pid: pid)
+                return false
+            },
+            processStartTimeProvider: { _ in 1_000 }
+        )
+
+        let result = controller.terminate(
+            pid: 777,
+            uid: 501,
+            name: "node",
+            action: .gracefulQuit,
+            expectedStartTimeNs: 1_000
+        )
+        #expect(result == .succeeded)
+        #expect(recorder.appTerminations == [777])
+        #expect(recorder.signals.count == 1)
+        #expect(recorder.signals[0].pid == 777)
+        #expect(recorder.signals[0].sig == SIGTERM)
+    }
 }
