@@ -104,6 +104,12 @@ final class MonitorController: ObservableObject {
     private static let logger = Logger(subsystem: "local.vitals.app", category: "monitor")
     private var bundleIDCache: [ProcessKey: String?] = [:]
     private var missingIconKeys: Set<ProcessKey> = []
+
+    // Non-@Published backing state updated on every tick so closed popovers incur zero SwiftUI churn.
+    private var latestHostMetrics: HostMetrics
+    private var latestProcesses: [ProcessMetrics] = []
+    private var latestDisplayNames: [ProcessKey: String] = [:]
+    private var latestActiveAlerts: [ActiveAlert] = []
     private var cancellables: Set<AnyCancellable> = []
     private nonisolated(unsafe) var workspaceObservers: [NSObjectProtocol] = []
     private nonisolated(unsafe) var powerObserver: NSObjectProtocol?
@@ -115,11 +121,13 @@ final class MonitorController: ObservableObject {
         self.settingsStore = settingsStore
         let loadedSettings = settingsStore.load()
         self.settings = loadedSettings
-        self.hostMetrics = HostMetrics(
+        let initialHost = HostMetrics(
             cpuPercent: 0,
             memoryUsedBytes: 0,
             memoryTotalBytes: ProcessInfo.processInfo.physicalMemory
         )
+        self.hostMetrics = initialHost
+        self.latestHostMetrics = initialHost
         let resolvedNotifications = notificationService ?? NotificationService()
         self.notificationService = resolvedNotifications
         self.processController = ProcessController(
@@ -140,14 +148,14 @@ final class MonitorController: ObservableObject {
         resolvedNotifications.onQuit = { [weak self] event in
             Task { @MainActor [weak self] in
                 guard let self,
-                      let target = self.processes.first(where: { $0.snapshot.key == event.processKey })
+                      let target = self.latestProcesses.first(where: { $0.snapshot.key == event.processKey })
                 else {
                     return
                 }
                 self.requestTermination(
                     pid: target.snapshot.key.pid,
                     uid: target.snapshot.uid,
-                    name: self.displayNames[target.snapshot.key] ?? target.snapshot.name,
+                    name: self.latestDisplayNames[target.snapshot.key] ?? target.snapshot.name,
                     action: .gracefulQuit,
                     expectedStartTimeNs: target.snapshot.key.startTimeNs
                 )
@@ -183,10 +191,19 @@ final class MonitorController: ObservableObject {
         isPopoverOpen = open
         scheduleTimer()
         if open {
+            flushLatestStateToUI()
             populateMissingAppIcons()
             notificationService.refreshAuthorizationStatus()
             refreshNow(scanPorts: true)
         }
+    }
+
+    private func flushLatestStateToUI() {
+        hostMetrics = latestHostMetrics
+        processes = latestProcesses
+        displayNames = latestDisplayNames
+        topProcesses = Self.selectTopProcesses(from: latestProcesses, limit: 3)
+        activeAlerts = latestActiveAlerts
     }
 
     func refreshNow(scanPorts: Bool? = nil) {
@@ -288,12 +305,12 @@ final class MonitorController: ObservableObject {
     // MARK: - Alerts, Snooze & Ignore Rules
 
     func ignoreProcess(key: ProcessKey) {
-        guard let metrics = processes.first(where: { $0.snapshot.key == key }) else { return }
-        let name = displayNames[key] ?? metrics.snapshot.name
+        guard let metrics = latestProcesses.first(where: { $0.snapshot.key == key }) else { return }
+        let name = latestDisplayNames[key] ?? metrics.snapshot.name
         let rule = settingsStore.makeIgnoreRule(for: metrics, displayName: name)
         addIgnoreRule(rule)
         alertEngine.dismiss(processKey: key)
-        var nextAlerts = activeAlerts
+        var nextAlerts = latestActiveAlerts
         nextAlerts.removeAll { $0.processKey == key }
         setActiveAlerts(nextAlerts)
         updateMenuBarStatus(now: Date())
@@ -323,11 +340,11 @@ final class MonitorController: ObservableObject {
             estimatedEnergy: event.estimatedEnergy,
             isBaseline: false
         )
-        let name = displayNames[event.processKey] ?? event.processName
+        let name = latestDisplayNames[event.processKey] ?? event.processName
         let rule = settingsStore.makeIgnoreRule(for: metrics, displayName: name)
         addIgnoreRule(rule)
         alertEngine.dismiss(processKey: event.processKey)
-        var nextAlerts = activeAlerts
+        var nextAlerts = latestActiveAlerts
         nextAlerts.removeAll { $0.processKey == event.processKey }
         setActiveAlerts(nextAlerts)
         updateMenuBarStatus(now: Date())
@@ -335,7 +352,7 @@ final class MonitorController: ObservableObject {
 
     func dismissAlert(processKey: ProcessKey) {
         alertEngine.dismiss(processKey: processKey)
-        var nextAlerts = activeAlerts
+        var nextAlerts = latestActiveAlerts
         nextAlerts.removeAll { $0.processKey == processKey }
         setActiveAlerts(nextAlerts)
         updateMenuBarStatus(now: Date())
@@ -346,6 +363,7 @@ final class MonitorController: ObservableObject {
         updated.snoozedUntil = until
         settings = updated
         settingsStore.save(updated)
+        reEvaluateAlerts(now: Date(), sendNotifications: false)
     }
 
     func updateThresholdsInMemory(_ thresholds: AlertThresholds) {
@@ -414,7 +432,7 @@ final class MonitorController: ObservableObject {
     // MARK: - Internal Snapshot Application & Enrichment
 
     private func applyBatch(_ batch: SampleBatch) {
-        hostMetrics = batch.hostMetrics
+        latestHostMetrics = batch.hostMetrics
 
         var liveKeys = Set<ProcessKey>()
         liveKeys.reserveCapacity(batch.processes.count)
@@ -442,9 +460,9 @@ final class MonitorController: ObservableObject {
                 bundleIDCache[key] = resolvedBundleID
 
                 if let localized = app?.localizedName, !localized.isEmpty {
-                    displayNames[key] = localized
+                    latestDisplayNames[key] = localized
                 } else {
-                    displayNames[key] = item.snapshot.name
+                    latestDisplayNames[key] = item.snapshot.name
                 }
 
                 if isPopoverOpen {
@@ -487,15 +505,21 @@ final class MonitorController: ObservableObject {
         // Prune caches for exited processes only when stale keys exist
         pruneDictionaryInPlace(&bundleIDCache, keeping: liveKeys)
         pruneDictionaryInPlace(&appIcons, keeping: liveKeys)
-        pruneDictionaryInPlace(&displayNames, keeping: liveKeys)
+        pruneDictionaryInPlace(&latestDisplayNames, keeping: liveKeys)
         if !missingIconKeys.isEmpty {
             missingIconKeys.formIntersection(liveKeys)
         }
 
-        processes = enrichedProcesses
-        topProcesses = Self.selectTopProcesses(from: enrichedProcesses, limit: 3)
-        if let scannedPorts = batch.ports {
-            ports = scannedPorts
+        latestProcesses = enrichedProcesses
+
+        if isPopoverOpen {
+            hostMetrics = latestHostMetrics
+            processes = latestProcesses
+            displayNames = latestDisplayNames
+            topProcesses = Self.selectTopProcesses(from: latestProcesses, limit: 3)
+            if let scannedPorts = batch.ports {
+                ports = scannedPorts
+            }
         }
 
         reEvaluateAlerts(now: batch.timestamp, sendNotifications: true)
@@ -554,7 +578,10 @@ final class MonitorController: ObservableObject {
     }
 
     private func setActiveAlerts(_ next: [ActiveAlert]) {
-        activeAlerts = next
+        latestActiveAlerts = next
+        if isPopoverOpen || activeAlerts.isEmpty != next.isEmpty {
+            activeAlerts = next
+        }
         let nextHasAlert = !next.isEmpty
         if hasActiveAlert != nextHasAlert {
             hasActiveAlert = nextHasAlert
@@ -565,7 +592,7 @@ final class MonitorController: ObservableObject {
         let next: FishStatus
         if let snoozedUntil = settings.snoozedUntil, snoozedUntil > now {
             next = .snoozed
-        } else if !activeAlerts.isEmpty {
+        } else if !latestActiveAlerts.isEmpty {
             next = .alert
         } else if isSystemElevated() {
             next = .elevated
@@ -579,17 +606,17 @@ final class MonitorController: ObservableObject {
     }
 
     private func isSystemElevated() -> Bool {
-        if hostMetrics.cpuPercent >= 50.0 {
+        if latestHostMetrics.cpuPercent >= 50.0 {
             return true
         }
-        if hostMetrics.memoryTotalBytes > 0 {
-            let memRatio = Double(hostMetrics.memoryUsedBytes) / Double(hostMetrics.memoryTotalBytes)
+        if latestHostMetrics.memoryTotalBytes > 0 {
+            let memRatio = Double(latestHostMetrics.memoryUsedBytes) / Double(latestHostMetrics.memoryTotalBytes)
             if memRatio >= 0.80 {
                 return true
             }
         }
         let cpuElevatedFloor = settings.thresholds.cpuPercent * 0.70
-        for item in processes where !item.isBaseline {
+        for item in latestProcesses where !item.isBaseline {
             if item.cpuPercent >= cpuElevatedFloor {
                 return true
             }
@@ -599,7 +626,7 @@ final class MonitorController: ObservableObject {
 
     private func reEvaluateAlerts(now: Date, sendNotifications: Bool) {
         let evaluation = alertEngine.evaluate(
-            metrics: processes,
+            metrics: latestProcesses,
             now: now,
             settings: settings
         )
@@ -608,7 +635,7 @@ final class MonitorController: ObservableObject {
 
         if sendNotifications {
             for event in evaluation.firedEvents {
-                let name = displayNames[event.processKey] ?? event.processName
+                let name = latestDisplayNames[event.processKey] ?? event.processName
                 notificationService.sendAlert(event, displayName: name)
             }
         }

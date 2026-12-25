@@ -197,12 +197,6 @@ struct PopoverRootView: View {
                 confirmationOverlay(confirmation)
             }
         }
-        .onAppear {
-            controller.setPopoverOpen(true)
-        }
-        .onDisappear {
-            controller.setPopoverOpen(false)
-        }
     }
 
     // MARK: - Header
