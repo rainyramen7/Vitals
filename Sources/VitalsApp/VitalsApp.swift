@@ -49,9 +49,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         let popover = NSPopover()
         popover.contentSize = NSSize(width: 364, height: 492)
         popover.behavior = .transient
-        popover.animates = true
+        popover.animates = false
         popover.delegate = self
         self.popover = popover
+
+        // Pre-build hosting controller shortly after launch (still zero background redraws because
+        // MonitorController gates @Published writes while closed) so the first click opens instantly.
+        let host = NSHostingController(rootView: PopoverRootView(controller: controller))
+        host.preferredContentSize = NSSize(width: 364, height: 492)
+        self.hostingController = host
+        popover.contentViewController = host
 
         // Observe ONLY discrete menuBarStatus changes (never processes/ports/hostMetrics).
         controller.$menuBarStatus
@@ -89,15 +96,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         if popover.isShown {
             popover.performClose(sender)
         } else {
-            if hostingController == nil {
-                let host = NSHostingController(rootView: PopoverRootView(controller: controller))
-                host.preferredContentSize = NSSize(width: 364, height: 492)
-                hostingController = host
-                popover.contentViewController = host
-            }
-            controller.setPopoverOpen(true)
+            controller.preparePopoverOpen()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            popover.contentViewController?.view.window?.makeKey()
+            // Defer FD/auth refresh and key-window focus past the opening frame so the popover appears instantaneously.
+            Task { @MainActor [weak self] in
+                guard let self, self.popover.isShown else { return }
+                self.popover.contentViewController?.view.window?.makeKey()
+                self.controller.setPopoverOpen(true, alreadyFlushed: true)
+            }
         }
     }
 

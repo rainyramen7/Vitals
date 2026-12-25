@@ -186,15 +186,32 @@ final class MonitorController: ObservableObject {
 
     // MARK: - Lifecycle & Refresh Control
 
-    func setPopoverOpen(_ open: Bool) {
+    /// Lightweight synchronous flush of already-cached metrics right before showing the popover.
+    func preparePopoverOpen() {
+        flushLatestStateToUI()
+    }
+
+    func setPopoverOpen(_ open: Bool, alreadyFlushed: Bool = false) {
         guard isPopoverOpen != open else { return }
         isPopoverOpen = open
         scheduleTimer()
         if open {
-            flushLatestStateToUI()
-            populateMissingAppIcons()
+            if !alreadyFlushed {
+                flushLatestStateToUI()
+            }
             notificationService.refreshAuthorizationStatus()
             refreshNow(scanPorts: true)
+        }
+    }
+
+    /// Loads an app icon lazily for a visible row (only called by ResourcesView instead of
+    /// blocking the popover open click for all ~340 processes).
+    func loadIconIfNeeded(for key: ProcessKey) {
+        guard appIcons[key] == nil, !missingIconKeys.contains(key) else { return }
+        if let icon = NSRunningApplication(processIdentifier: key.pid)?.icon {
+            appIcons[key] = icon
+        } else {
+            missingIconKeys.insert(key)
         }
     }
 
@@ -447,13 +464,6 @@ final class MonitorController: ObservableObject {
             let bundleID: String?
             if let cachedBundle = bundleIDCache[key] {
                 bundleID = cachedBundle
-                if isPopoverOpen && appIcons[key] == nil && !missingIconKeys.contains(key) {
-                    if let icon = NSRunningApplication(processIdentifier: key.pid)?.icon {
-                        appIcons[key] = icon
-                    } else {
-                        missingIconKeys.insert(key)
-                    }
-                }
             } else {
                 let app = NSRunningApplication(processIdentifier: key.pid)
                 let resolvedBundleID = app?.bundleIdentifier ?? item.snapshot.bundleIdentifier
@@ -465,13 +475,6 @@ final class MonitorController: ObservableObject {
                     latestDisplayNames[key] = item.snapshot.name
                 }
 
-                if isPopoverOpen {
-                    if let icon = app?.icon {
-                        appIcons[key] = icon
-                    } else {
-                        missingIconKeys.insert(key)
-                    }
-                }
                 bundleID = resolvedBundleID
             }
 
@@ -523,18 +526,6 @@ final class MonitorController: ObservableObject {
         }
 
         reEvaluateAlerts(now: batch.timestamp, sendNotifications: true)
-    }
-
-    private func populateMissingAppIcons() {
-        for process in processes {
-            let key = process.snapshot.key
-            guard appIcons[key] == nil, !missingIconKeys.contains(key) else { continue }
-            if let icon = NSRunningApplication(processIdentifier: key.pid)?.icon {
-                appIcons[key] = icon
-            } else {
-                missingIconKeys.insert(key)
-            }
-        }
     }
 
     private func pruneDictionaryInPlace<Value>(_ dictionary: inout [ProcessKey: Value], keeping liveKeys: Set<ProcessKey>) {

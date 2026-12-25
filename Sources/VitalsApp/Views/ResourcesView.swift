@@ -100,6 +100,9 @@ struct ResourcesView: View {
                     } else {
                         ForEach(filteredProcesses, id: \.snapshot.key) { process in
                             processRow(process)
+                                .onAppear {
+                                    controller.loadIconIfNeeded(for: process.snapshot.key)
+                                }
                             HairlineDivider()
                                 .padding(.leading, 14)
                         }
