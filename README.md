@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/icon.png" width="128" height="128" alt="Vitals app icon">
+</p>
+
 # Vitals
 
 A lightweight, native macOS menu bar app for spotting runaway apps and cleaning up leftover local dev servers — without opening Activity Monitor or running `lsof`.
@@ -94,8 +98,11 @@ open /Applications/Vitals.app
 
 ```text
 ├── Package.swift
+├── Resources/
+│   └── AppIcon.icns              # Native macOS app icon (Fjord Slate + Glacier Blue fish)
 ├── scripts/
-│   └── build-app.sh              # Release build, Info.plist, ad-hoc codesign & verify
+│   ├── build-app.sh              # Release build, Info.plist, ad-hoc codesign & verify
+│   └── generate-icon.swift       # Reproducible CoreGraphics/ImageIO icon generator
 ├── Sources/
 │   ├── VitalsCore/               # Pure Swift + libproc/Mach (no SwiftUI/AppKit)
 │   │   ├── Models.swift

@@ -11,6 +11,7 @@ CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 INFO_PLIST="$CONTENTS_DIR/Info.plist"
+ICON_SRC="$REPO_ROOT/Resources/AppIcon.icns"
 EXECUTABLE_SRC="$REPO_ROOT/.build/release/VitalsApp"
 EXECUTABLE_DST="$MACOS_DIR/$APP_NAME"
 
@@ -54,6 +55,10 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$EXECUTABLE_SRC" "$EXECUTABLE_DST"
 chmod +x "$EXECUTABLE_DST"
 
+if [[ -f "$ICON_SRC" ]]; then
+    cp "$ICON_SRC" "$RESOURCES_DIR/AppIcon.icns"
+fi
+
 cat > "$INFO_PLIST" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -67,6 +72,8 @@ cat > "$INFO_PLIST" <<'EOF'
     <string>local.vitals.app</string>
     <key>CFBundleExecutable</key>
     <string>Vitals</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
